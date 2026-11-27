@@ -103,9 +103,10 @@ int main(int argc, char **argv) {
     uint64_t delta = start - aligned;
     uint64_t length = cryptsize + delta;
 
-    if (delta != 0) {
-        // The kernel takes only a page-aligned address (it answers EINVAL otherwise), so a range that starts inside a
-        // page cannot be decrypted: say so without asking.
+    if (model && delta != 0) {
+        // From iOS 16 the kernel takes only a page-aligned address (it answers EINVAL otherwise), so a range that
+        // starts inside a page cannot be decrypted: say so without asking. Older systems keep the mapping that starts
+        // on the page and are given the address inside it.
         fprintf(stderr, "mremap_encrypted failed: the range starts at 0x%llx, which is not on a %llu-byte page boundary (errno 22)\n",
                 (unsigned long long)start, (unsigned long long)page);
         close(fd);
