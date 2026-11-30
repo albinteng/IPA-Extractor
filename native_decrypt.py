@@ -33,7 +33,7 @@ AUTO, MREMAP, MEMORY = 'auto', 'mremap', 'memory'
 CHOICES = (AUTO, MREMAP, MEMORY)
 BINARIES = {MREMAP: 'mremap_decrypt', MEMORY: 'memory_decrypt'}
 MEMORY_FROM_IOS = 16      # from iOS 16 on, file mapping decrypts only ranges that start on a page (see mappable)
-PAGE_SIZE = 16384         # the page size of every device that runs iOS 16 (A9 and later)
+PAGE_SIZE = 16384         # the page size of every device that runs iOS 16 (A9 and later); the helper asks the system itself
 HELPER_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'helpers', 'bin')
 # Where the helpers are put on the device: the first folder a helper can be run from.
 REMOTE_DIRS = ('/var/tmp/ipa_extractor_helpers', '/var/mobile/Media/ipa_extractor_helpers')
@@ -66,6 +66,12 @@ def auto_maps(value, ios_major):
     """True when "auto" is chosen on an iOS where file mapping works for some apps (16 and later): those whose files
     it can decrypt use it, the others the process memory (see run)."""
     return setting(value) == AUTO and ios_major is not None and ios_major >= MEMORY_FROM_IOS
+
+
+def plan(value, ios_major):
+    """(helper, auto) for a helper setting on an iOS version: the helper to use and whether "auto" may still turn to the
+    other one for an app (see run)."""
+    return choose(value, ios_major), auto_maps(value, ios_major)
 
 
 def mappable(jobs):
@@ -428,12 +434,6 @@ def run(device, method, bundle, app_path, jobs, work, report, log=lambda text: N
         run_mremap(device, jobs, work, report, cancelled)
     else:
         run_memory(device, bundle, app_path, jobs, work, report, log, cancelled)
-
-
-def version_text(device_os):
-    """'16.1.2' for 'iOS 16.1.2' or 'iPhone OS 16.1.2'; '' when there is no version."""
-    match = re.search(r'(\d+(?:\.\d+)*)\s*$', device_os or '')
-    return match.group(1) if match else ''
 
 
 def ios_major(version):

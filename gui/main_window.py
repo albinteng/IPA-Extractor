@@ -1418,11 +1418,11 @@ class MainWindow(DumpEngine, QMainWindow):
         if outdir is None:
             return
         self.log(Text('log_start_native' if native else 'log_start_direct' if direct else 'log_start', n=len(jobs)))
-        helper = native_decrypt.choose(self.var_native_helper.get(), ios_major(self.device_os)) if native else None
+        helper, auto = native_decrypt.plan(self.var_native_helper.get(), ios_major(self.device_os)) if native else (None, False)
         try:
             # The overwrite question may have stayed open while the connection dropped: nothing is left to read here.
             options = dict(direct=direct, native=helper, method=helper or decrypt_method(self.device_os),
-                           native_auto=bool(native) and native_decrypt.auto_maps(self.var_native_helper.get(), ios_major(self.device_os)),
+                           native_auto=auto,
                            host=self.endpoint[0], port=str(self.endpoint[1]),
                            user=self.var_user.get().strip(), password=self.var_password.get(),
                            frida='127.0.0.1:{}'.format(self.tunnel.local_port) if self.tunnel else None,

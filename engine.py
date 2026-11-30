@@ -3,7 +3,7 @@
 """The part of IPA Extractor that needs no window: settings, the SSH connection, and DumpEngine, which copies and
 decrypts apps. The window (gui/) and the command line (ipa_cli.py) both build on it; it never imports Qt."""
 
-__version__ = '5.1'
+__version__ = '5.2'
 APP_NAME = 'IPA Extractor'
 PROJECT_URL = 'https://github.com/albinteng/IPA-Extractor'
 
@@ -47,7 +47,6 @@ WORKER = os.path.join(script_dir, 'dump_worker.py')
 REPAIR_WORKER = os.path.join(script_dir, 'repair_worker.py')
 REPAIR_STALL = 90     # seconds without output after which repair_worker.py counts as hung
 REPAIR_RETRIES = 3    # times frida-server is restarted for one app's files, while each try gets further
-MEMORY_FROM_IOS = 16  # from iOS 16 on, "auto" maps the files of an app only when every encrypted range starts on a page, else reads memory
 PROBE = os.path.join(script_dir, 'frida_probe.py')
 PROBE_TIMEOUT = 30
 ASSETS = os.path.join(script_dir, 'assets')
@@ -434,7 +433,7 @@ def ios_major(device_os):
 def decrypt_method(device_os):
     """How repair_worker.py decrypts on this device: mremap (iOS 15 and earlier) or memory."""
     major_version = ios_major(device_os)
-    return 'memory' if major_version is not None and major_version >= MEMORY_FROM_IOS else 'mremap'
+    return 'memory' if major_version is not None and major_version >= native_decrypt.MEMORY_FROM_IOS else 'mremap'
 
 
 def per_slice_copies(options):

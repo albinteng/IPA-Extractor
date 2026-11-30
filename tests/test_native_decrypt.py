@@ -40,11 +40,6 @@ class ChoiceTests(unittest.TestCase):
         for value in ('', None, 'frida', 'MEMORY'):
             self.assertEqual(native_decrypt.setting(value), native_decrypt.AUTO)
 
-    def test_version_text(self):
-        self.assertEqual(native_decrypt.version_text('iOS 16.1.2'), '16.1.2')
-        self.assertEqual(native_decrypt.version_text('iPhone OS 12.4'), '12.4')
-        self.assertEqual(native_decrypt.version_text(None), '')
-
     def test_ios_major(self):
         self.assertEqual(native_decrypt.ios_major('iOS 16.1.2'), 16)
         self.assertEqual(native_decrypt.ios_major('iPhone OS 12.4'), 12)
@@ -123,7 +118,8 @@ class RoutingTests(unittest.TestCase):
     UNALIGNED = [job([slice_(offset=0, cryptoff=0x4000)]), job([slice_(offset=0, cryptoff=0x57000)])]
 
     def route(self, jobs, method, auto):
-        with mock.patch.object(native_decrypt, 'run_mremap') as mapped,                 mock.patch.object(native_decrypt, 'run_memory') as memory:
+        with mock.patch.object(native_decrypt, 'run_mremap') as mapped, \
+                mock.patch.object(native_decrypt, 'run_memory') as memory:
             native_decrypt.run('device', method, 'com.x.app', '/app', jobs, '/work', lambda *a: None, auto=auto)
         return mapped.called, memory.called
 
@@ -134,6 +130,11 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(native_decrypt.auto_maps('auto', None))
         self.assertFalse(native_decrypt.auto_maps('memory', 17))
         self.assertFalse(native_decrypt.auto_maps('mremap', 17))
+
+    def test_plan_gives_the_helper_and_whether_auto_may_still_map(self):
+        self.assertEqual(native_decrypt.plan('auto', 16), (native_decrypt.MEMORY, True))
+        self.assertEqual(native_decrypt.plan('auto', 15), (native_decrypt.MREMAP, False))
+        self.assertEqual(native_decrypt.plan('mremap', 17), (native_decrypt.MREMAP, False))
 
     def test_a_range_must_start_on_a_16k_page(self):
         self.assertTrue(native_decrypt.mappable([job([slice_(offset=0x8000, cryptoff=0x4000)])]))
