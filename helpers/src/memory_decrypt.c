@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -91,12 +92,17 @@ static void on_signal(int sig) {
     _exit(128 + sig);
 }
 
-// Waits up to `ms` for a child to end. 1 when it is gone (or was never ours to wait for), 0 when it is still there.
+// Waits up to `ms` for a process to end. 1 when it is gone, 0 when it is still there. A child is waited for; for a
+// process that is not ours (waitpid fails) it is gone when kill(pid, 0) finds no such process.
 static int wait_gone(pid_t pid, int ms) {
     for (int waited = 0;; waited += 10) {
         int st = 0;
         pid_t w = waitpid(pid, &st, WNOHANG);
-        if (w == pid || (w < 0 && errno != EINTR)) return 1;
+        int err = errno;
+        // A traced child also reports a stop (not an end): only an exit or a death by a signal counts.
+        if (w == pid && (WIFEXITED(st) || WIFSIGNALED(st))) return 1;
+        // Not ours to wait for (ECHILD) or any other waitpid error: the process is gone only when none is there any more.
+        if (w < 0 && err != EINTR && kill(pid, 0) != 0 && errno == ESRCH) return 1;
         if (waited >= ms) return 0;
         usleep(10000);
     }
@@ -144,72 +150,135 @@ static int read_mem(task_t task, uint64_t addr, void *buf, uint64_t len) {
 // ---------------------------------------------------------------- files
 static int mkdir_p(const char *path) {
     char tmp[4096];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) { errno = ENAMETOOLONG; return -1; }
+    memcpy(tmp, path, len + 1);
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
-            mkdir(tmp, 0755);
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
             *p = '/';
         }
     }
     return 0;
 }
 
-static int copy_file(const char *src, const char *dst) {
-    int in = open(src, O_RDONLY);
-    if (in < 0) return -1;
-    mkdir_p(dst);
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-    if (out < 0) {
-        close(in);
+// Creates a new file next to dst under a name of its own (<dst>.part.XXXXXX), to be renamed onto dst once it is complete:
+// a result already there, a link at dst and another run's part file are never touched. It is private (mode 0600) until
+// finish_part gives it its mode. Returns the descriptor (-1 on error); `part` gets the name.
+static int open_part(const char *dst, char *part, size_t cap) {
+    if (snprintf(part, cap, "%s.part.XXXXXX", dst) >= (int)cap) {
+        errno = ENAMETOOLONG;
         return -1;
     }
+    return mkstemp(part);
+}
+
+// Gives a part file its mode and puts it in place; on any failure (also an earlier one: `ok` 0) removes it. 0 on success.
+static int finish_part(int fd, const char *part, const char *dst, int ok, mode_t mode) {
+    int saved = errno;
+    if (ok && fchmod(fd, mode) != 0) { ok = 0; saved = errno; }
+    if (close(fd) != 0 && ok) { ok = 0; saved = errno; }
+    if (ok && rename(part, dst) != 0) { ok = 0; saved = errno; }
+    if (!ok) unlink(part);
+    errno = saved;
+    return ok ? 0 : -1;
+}
+
+// Copies the whole file open as `in` into the open descriptor `out`.
+static int copy_into(int in, int out) {
     static char buf[1 << 20];
-    ssize_t n;
-    int rc = 0;
-    while ((n = read(in, buf, sizeof(buf))) > 0) {
-        char *p = buf;
+    off_t at = 0;
+    for (;;) {
+        ssize_t n = pread(in, buf, sizeof(buf), at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (n == 0) return 0;
+        at += n;
+        char *pos = buf;
         while (n > 0) {
-            ssize_t w = write(out, p, (size_t)n);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                rc = -1;
-                goto done;
-            }
-            p += w;
+            ssize_t w = write(out, pos, (size_t)n);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { if (w == 0) errno = EIO; return -1; }
+            pos += w;
             n -= w;
         }
     }
-    if (n < 0) rc = -1;
-done:
-    close(in);
-    close(out);
-    return rc;
+}
+
+static int pread_all(int fd, void *buf, size_t len, off_t at) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, (char *)buf + done, len - done, at + (off_t)done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { if (n == 0) errno = EIO; return -1; }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int pwrite_all(int fd, const void *buf, size_t len, off_t at) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, (const char *)buf + done, len - done, at + (off_t)done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { if (n == 0) errno = EIO; return -1; }
+        done += (size_t)n;
+    }
+    return 0;
 }
 
 static uint32_t be32(uint32_t v) { return __builtin_bswap32(v); }
 
-// Offset of the slice with this cputype/subtype in the file (0 for a thin file).
-static int find_slice(int fd, cpu_type_t cpu, cpu_subtype_t sub, uint64_t *slice_off) {
-    uint8_t head[4096];
-    if (pread(fd, head, sizeof(head), 0) < 32) return -1;
-    uint32_t magic = *(uint32_t *)head;
-    if (magic == FAT_CIGAM) {
-        uint32_t n = be32(((struct fat_header *)head)->nfat_arch);
-        struct fat_arch *arch = (struct fat_arch *)(head + sizeof(struct fat_header));
-        for (uint32_t i = 0; i < n && (uint8_t *)(arch + i + 1) <= head + sizeof(head); i++) {
-            if ((cpu_type_t)be32((uint32_t)arch[i].cputype) == cpu &&
-                ((cpu_subtype_t)be32((uint32_t)arch[i].cpusubtype) & 0xffffff) == (sub & 0xffffff)) {
-                *slice_off = be32(arch[i].offset);
-                return 0;
+static uint64_t be64(uint64_t v) { return __builtin_bswap64(v); }
+
+// Offset and size of the slice with this cputype/subtype in the file (the whole file for a thin one). The architecture
+// table of a FAT file is not assumed to fit in 4 KB, and the slice is checked to lie inside the file.
+static int find_slice(int fd, cpu_type_t cpu, cpu_subtype_t sub, uint64_t *slice_off, uint64_t *slice_size) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 32) return -1;
+    uint8_t head[32];
+    if (pread_all(fd, head, sizeof(head), 0) != 0) return -1;
+    uint32_t magic;
+    memcpy(&magic, head, sizeof(magic));
+    if (magic == FAT_CIGAM || magic == FAT_CIGAM_64) {
+        struct fat_header fh;
+        memcpy(&fh, head, sizeof(fh));
+        uint32_t n = be32(fh.nfat_arch);
+        size_t stride = magic == FAT_CIGAM_64 ? sizeof(struct fat_arch_64) : sizeof(struct fat_arch);
+        if (n == 0 || n > 4096 || (uint64_t)n * stride > (uint64_t)st.st_size - sizeof(fh)) return -1;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t aoff = sizeof(fh) + (uint64_t)i * stride;
+            uint8_t arch[sizeof(struct fat_arch_64)];
+            if (pread_all(fd, arch, stride, (off_t)aoff) != 0) return -1;
+            uint32_t ctype, csub;
+            memcpy(&ctype, arch, 4);
+            memcpy(&csub, arch + 4, 4);
+            ctype = be32(ctype); csub = be32(csub);
+            if ((cpu_type_t)ctype != cpu || ((cpu_subtype_t)csub & 0xffffff) != (sub & 0xffffff)) continue;
+            uint64_t off = 0, sz = 0;
+            if (magic == FAT_CIGAM_64) {
+                memcpy(&off, arch + 8, 8); memcpy(&sz, arch + 16, 8);
+                off = be64(off); sz = be64(sz);
+            } else {
+                uint32_t o32, s32;
+                memcpy(&o32, arch + 8, 4); memcpy(&s32, arch + 12, 4);
+                off = be32(o32); sz = be32(s32);
             }
+            if (off > (uint64_t)st.st_size || sz < sizeof(struct mach_header) ||
+                sz > (uint64_t)st.st_size - off) return -1;
+            *slice_off = off;
+            *slice_size = sz;
+            return 0;
         }
         return -1;
     }
-    if (magic == FAT_CIGAM_64) return -1;
-    struct mach_header *mh = (struct mach_header *)head;
-    if ((magic == MH_MAGIC || magic == MH_MAGIC_64) && mh->cputype == cpu && (mh->cpusubtype & 0xffffff) == (sub & 0xffffff)) {
+    struct mach_header mh;
+    memcpy(&mh, head, sizeof(mh));
+    if ((magic == MH_MAGIC || magic == MH_MAGIC_64) && mh.cputype == cpu &&
+        (mh.cpusubtype & 0xffffff) == (sub & 0xffffff)) {
         *slice_off = 0;
+        *slice_size = (uint64_t)st.st_size;
         return 0;
     }
     return -1;
@@ -220,60 +289,93 @@ struct crypt {
     uint64_t cryptid_pos; // file offset of the cryptid field
 };
 
-static int get_crypt(int fd, uint64_t slice_off, struct crypt *out) {
-    uint8_t buf[32768];
-    ssize_t got = pread(fd, buf, sizeof(buf), (off_t)slice_off);
-    if (got < (ssize_t)sizeof(struct mach_header)) return -1;
-    struct mach_header *mh = (struct mach_header *)buf;
-    size_t off = mh->magic == MH_MAGIC_64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header);
-    for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= (size_t)got; i++) {
-        struct load_command *lc = (struct load_command *)(buf + off);
-        if ((lc->cmd == LC_ENCRYPTION_INFO || lc->cmd == LC_ENCRYPTION_INFO_64) && off + 20 <= (size_t)got) {
-            struct encryption_info_command *e = (struct encryption_info_command *)lc;
-            out->cryptoff = e->cryptoff;
-            out->cryptsize = e->cryptsize;
-            out->cryptid = e->cryptid;
-            out->cryptid_pos = slice_off + off + 16;
-            return 0;
+// 0: found, 1: the slice has no encryption command, -1: it cannot be read or is malformed. The header, the load commands
+// and the encrypted range all have to lie inside the slice.
+static int get_crypt(int fd, uint64_t slice_off, uint64_t slice_size, struct crypt *out) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || slice_size < 32 || slice_off > (uint64_t)st.st_size ||
+        slice_size > (uint64_t)st.st_size - slice_off) return -1;
+    struct mach_header_64 hdr;
+    if (pread_all(fd, &hdr, sizeof(hdr), (off_t)slice_off) != 0) return -1;
+    if (hdr.magic != MH_MAGIC_64 && hdr.magic != MH_MAGIC) return -1;
+    size_t header_len = hdr.magic == MH_MAGIC_64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header);
+    // Large command tables are uncommon but valid; cap malformed values for safety.
+    if (hdr.sizeofcmds > (1u << 22) || hdr.ncmds > 65536 ||
+        header_len + (uint64_t)hdr.sizeofcmds > slice_size) return -1;
+    size_t total = header_len + (size_t)hdr.sizeofcmds;
+    uint8_t *buf = malloc(total);
+    if (!buf) return -1;
+    int result = 1;
+    if (pread_all(fd, buf, total, (off_t)slice_off) != 0) { result = -1; goto done; }
+    size_t at = header_len;
+    for (uint32_t i = 0; i < hdr.ncmds; i++) {
+        if (at > total || total - at < sizeof(struct load_command)) { result = -1; break; }
+        struct load_command lc;
+        memcpy(&lc, buf + at, sizeof(lc));
+        if (lc.cmdsize < sizeof(struct load_command) || lc.cmdsize > total - at) { result = -1; break; }
+        if (lc.cmd == LC_ENCRYPTION_INFO || lc.cmd == LC_ENCRYPTION_INFO_64) {
+            size_t required = lc.cmd == LC_ENCRYPTION_INFO_64 ?
+                sizeof(struct encryption_info_command_64) : sizeof(struct encryption_info_command);
+            if (lc.cmdsize < required) { result = -1; break; }
+            struct encryption_info_command e;
+            memcpy(&e, buf + at, sizeof(e));
+            if ((uint64_t)e.cryptoff > slice_size || (uint64_t)e.cryptsize > slice_size - e.cryptoff) {
+                result = -1;
+                break;
+            }
+            out->cryptoff = e.cryptoff;
+            out->cryptsize = e.cryptsize;
+            out->cryptid = e.cryptid;
+            out->cryptid_pos = slice_off + at + 16;
+            result = 0;
+            break;
         }
-        if (lc->cmdsize == 0) break;
-        off += lc->cmdsize;
+        at += lc.cmdsize;
     }
-    return 1; // no encryption command
+done:
+    free(buf);
+    return result;
 }
 
 // ---------------------------------------------------------------- images
 static int g_ranges; // --ranges: write only the decrypted ranges
 
 // Dumps the image mapped at `base` in the task. `rel` is its path relative to the bundle.
-static void dump_image(task_t task, uint64_t base, const char *src, const char *rel, const char *out_root) {
+// 1 when the image is settled (dumped or nothing to dump), 0 when it failed and may be tried again later.
+static int dump_image(task_t task, uint64_t base, const char *src, const char *rel, const char *out_root) {
     struct mach_header_64 rt;
     if (read_mem(task, base, &rt, sizeof(rt)) != 0) {
         printf("FAIL\t%s\tcannot read the image header\n", rel);
-        return;
+        return 0;
     }
     if (rt.magic != MH_MAGIC_64 && rt.magic != MH_MAGIC) {
         printf("FAIL\t%s\tnot a Mach-O image in memory\n", rel);
-        return;
+        return 0;
     }
     int fd = open(src, O_RDONLY);
     if (fd < 0) {
         printf("FAIL\t%s\topen: %s\n", rel, strerror(errno));
-        return;
+        return 0;
     }
-    uint64_t slice_off = 0;
+    uint64_t slice_off = 0, slice_size = 0;
     struct crypt c;
-    if (find_slice(fd, rt.cputype, rt.cpusubtype, &slice_off) != 0) {
+    if (find_slice(fd, rt.cputype, rt.cpusubtype, &slice_off, &slice_size) != 0) {
         printf("FAIL\t%s\tno file slice for cpu 0x%x/%d\n", rel, rt.cputype, rt.cpusubtype & 0xffffff);
         close(fd);
-        return;
+        return 0;
     }
-    int cr = get_crypt(fd, slice_off, &c);
-    if (cr != 0 || c.cryptid == 0) {
+    int cr = get_crypt(fd, slice_off, slice_size, &c);
+    if (cr < 0) {
+        printf("FAIL\t%s\tmalformed Mach-O or cannot read load commands\n", rel);
+        close(fd);
+        return 0;
+    }
+    if (cr > 0 || c.cryptid == 0) {
         printf("SKIP\t%s\t%s\n", rel, cr == 0 ? "cryptid 0" : "no encryption info");
         close(fd);
-        return;
+        return 1;
     }
+    int settled = 0;
     uint8_t *mem = malloc(c.cryptsize);
     uint8_t *enc = malloc(c.cryptsize);
     if (!mem || !enc) {
@@ -281,13 +383,13 @@ static void dump_image(task_t task, uint64_t base, const char *src, const char *
         free(mem);
         free(enc);
         close(fd);
-        return;
+        return 0;
     }
     if (read_mem(task, base + c.cryptoff, mem, c.cryptsize) != 0) {
         printf("FAIL\t%s\tcannot read the decrypted range\n", rel);
         goto out;
     }
-    if (pread(fd, enc, c.cryptsize, (off_t)(slice_off + c.cryptoff)) != (ssize_t)c.cryptsize) {
+    if (pread_all(fd, enc, c.cryptsize, (off_t)(slice_off + c.cryptoff)) != 0) {
         printf("FAIL\t%s\tcannot read the encrypted range from the file\n", rel);
         goto out;
     }
@@ -304,46 +406,56 @@ static void dump_image(task_t task, uint64_t base, const char *src, const char *
     char dst[4096];
     if (g_ranges) {
         // Only the decrypted range, as <out_root>/<rel>.range: no copy of a file that may be hundreds of MB.
-        snprintf(dst, sizeof(dst), "%s/%s.range", out_root, rel);
-        mkdir_p(dst);
-        int rfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (snprintf(dst, sizeof(dst), "%s/%s.range", out_root, rel) >= (int)sizeof(dst)) {
+            printf("FAIL\t%s\twrite: path too long\n", rel);
+            goto out;
+        }
+        char part[4100];
+        int mk_ok = mkdir_p(dst);
+        int rfd = mk_ok == 0 ? open_part(dst, part, sizeof(part)) : -1;
         uint64_t done = 0;
         while (rfd >= 0 && done < c.cryptsize) {
             ssize_t w = write(rfd, mem + done, c.cryptsize - done);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { if (w == 0) errno = EIO; break; }
             done += (uint64_t)w;
         }
-        if (rfd >= 0) close(rfd);
-        if (rfd < 0 || done != c.cryptsize) {
+        if (rfd < 0 || finish_part(rfd, part, dst, done == c.cryptsize, 0644) != 0) {
             printf("FAIL\t%s\twrite: %s\n", rel, strerror(errno));
             goto out;
         }
         printf("OK\t%s\t%d\t%d\t%u\t%u\n", rel, rt.cputype, rt.cpusubtype & 0xffffff, c.cryptoff, c.cryptsize);
+        settled = 1;
         goto out;
     }
-    snprintf(dst, sizeof(dst), "%s/%s", out_root, rel);
-    if (copy_file(src, dst) != 0) {
+    if (snprintf(dst, sizeof(dst), "%s/%s", out_root, rel) >= (int)sizeof(dst)) {
+        printf("FAIL\t%s\tcopy: path too long\n", rel);
+        goto out;
+    }
+    // The source itself (the same path, a hard link or a link to it) is never replaced.
+    struct stat from, to;
+    if (fstat(fd, &from) == 0 && stat(dst, &to) == 0 && from.st_dev == to.st_dev && from.st_ino == to.st_ino) {
+        printf("FAIL\t%s\tcopy: the output is the source file\n", rel);
+        goto out;
+    }
+    char part[4100];
+    int ofd = mkdir_p(dst) == 0 ? open_part(dst, part, sizeof(part)) : -1;
+    uint32_t zero = 0;
+    int wrote = ofd >= 0 && copy_into(fd, ofd) == 0 &&
+                pwrite_all(ofd, mem, c.cryptsize, (off_t)(slice_off + c.cryptoff)) == 0 &&
+                pwrite_all(ofd, &zero, 4, (off_t)c.cryptid_pos) == 0;
+    if (ofd < 0 || finish_part(ofd, part, dst, wrote, 0755) != 0) {
         printf("FAIL\t%s\tcopy: %s\n", rel, strerror(errno));
         goto out;
     }
-    int ofd = open(dst, O_WRONLY);
-    uint32_t zero = 0;
-    if (ofd < 0 || pwrite(ofd, mem, c.cryptsize, (off_t)(slice_off + c.cryptoff)) != (ssize_t)c.cryptsize ||
-        pwrite(ofd, &zero, 4, (off_t)c.cryptid_pos) != 4) {
-        printf("FAIL\t%s\twrite: %s\n", rel, strerror(errno));
-        if (ofd >= 0) close(ofd);
-        goto out;
-    }
-    close(ofd);
     printf("OK\t%s\tcpu 0x%x/%d cryptsize %u\n", rel, rt.cputype, rt.cpusubtype & 0xffffff, c.cryptsize);
+    settled = 1;
 out:
     free(mem);
     free(enc);
     close(fd);
     fflush(stdout);
+    return settled;
 }
 
 static int find_main_base(task_t task, uint64_t *out) {
@@ -367,31 +479,60 @@ static int find_main_base(task_t task, uint64_t *out) {
     }
 }
 
-// dyld's list of loaded images in the task. Returns the count (0 when dyld has not published any yet).
+// Reads the NUL-terminated string at `addr` in the task into buf (cap bytes, the NUL included). A chunk never crosses a
+// 4 KB boundary, so a short string that ends just before an unmapped page is read all the same. 1 on success; 0 when it
+// cannot be read or has no end within the room (a shortened path would name another file).
+static int read_cstring(task_t task, uint64_t addr, char *buf, size_t cap) {
+    size_t have = 0;
+    while (have < cap) {
+        uint64_t at = addr + have;
+        size_t chunk = 4096 - (size_t)(at & 4095);
+        if (chunk > cap - have) chunk = cap - have;
+        uint64_t got = 0;
+        if (xvm_read(task, at, chunk, (uint64_t)(uintptr_t)(buf + have), &got) != KERN_SUCCESS || got != chunk) return 0;
+        char *end = memchr(buf + have, 0, chunk);
+        if (end) return 1;
+        have += chunk;
+    }
+    return 0;
+}
+
+// Set by list_images: 1 when the list could not be read (an error), 0 when it was (also when it is empty).
+static int g_list_failed;
+
+// dyld's list of loaded images in the task. Returns the count: 0 when dyld has not published any yet, and also 0 when
+// the list could not be read (g_list_failed tells the two apart).
 static uint32_t list_images(task_t task, struct dyld_image_info **infos, char **paths) {
     struct task_dyld_info tdi;
     mach_msg_type_number_t cnt = TASK_DYLD_INFO_COUNT;
-    if (task_info(task, TASK_DYLD_INFO, (task_info_t)&tdi, &cnt) != KERN_SUCCESS || !tdi.all_image_info_addr) return 0;
+    g_list_failed = 0;
+    if (task_info(task, TASK_DYLD_INFO, (task_info_t)&tdi, &cnt) != KERN_SUCCESS) { g_list_failed = 1; return 0; }
+    if (!tdi.all_image_info_addr) return 0;
     struct dyld_all_image_infos aii;
     uint64_t got = 0;
-    if (xvm_read(task, tdi.all_image_info_addr, sizeof(aii), (uint64_t)(uintptr_t)&aii, &got) != KERN_SUCCESS) return 0;
-    if (aii.infoArrayCount == 0 || !aii.infoArray) return 0;
+    if (xvm_read(task, tdi.all_image_info_addr, sizeof(aii), (uint64_t)(uintptr_t)&aii, &got) != KERN_SUCCESS || got != sizeof(aii)) {
+        g_list_failed = 1;
+        return 0;
+    }
+    if (aii.infoArrayCount == 0) return 0;
+    if (!aii.infoArray) { g_list_failed = 1; return 0; }
     uint32_t n = aii.infoArrayCount;
+    if (n > 8192) { note("invalid dyld image count: %u", n); g_list_failed = 1; return 0; }
     struct dyld_image_info *arr = calloc(n, sizeof(*arr));
     char *pool = calloc(n, 1024);
-    if (!arr || !pool) return 0;
-    if (xvm_read(task, (uint64_t)(uintptr_t)aii.infoArray, sizeof(*arr) * n, (uint64_t)(uintptr_t)arr, &got) != KERN_SUCCESS) {
+    if (!arr || !pool) { free(arr); free(pool); g_list_failed = 1; return 0; }
+    if (xvm_read(task, (uint64_t)(uintptr_t)aii.infoArray, sizeof(*arr) * n, (uint64_t)(uintptr_t)arr, &got) != KERN_SUCCESS || got != sizeof(*arr) * n) {
         free(arr);
         free(pool);
+        g_list_failed = 1;
         return 0;
     }
     for (uint32_t i = 0; i < n; i++) {
         char *slot = pool + (size_t)i * 1024;
-        uint64_t g = 0;
-        if (arr[i].imageFilePath && xvm_read(task, (uint64_t)(uintptr_t)arr[i].imageFilePath, 1023, (uint64_t)(uintptr_t)slot, &g) == KERN_SUCCESS) {
-            slot[1023] = 0;
+        if (arr[i].imageFilePath && read_cstring(task, (uint64_t)(uintptr_t)arr[i].imageFilePath, slot, 1024)) {
             arr[i].imageFilePath = slot;
         } else {
+            if (arr[i].imageFilePath) note("dyld image %u: its path cannot be read", i);
             arr[i].imageFilePath = NULL;
         }
     }
@@ -400,11 +541,28 @@ static uint32_t list_images(task_t task, struct dyld_image_info **infos, char **
     return n;
 }
 
+// The path without a leading /private (/private/var and /var are the same place).
+static const char *without_private(const char *path) {
+    return strncmp(path, "/private/", 9) == 0 ? path + 8 : path;
+}
+
+// The part of `path` below the folder `root` (NULL when it is not inside it), whichever of the two is spelled with /private.
 static const char *relative_to(const char *path, const char *root) {
-    size_t n = strlen(root);
-    if (strncmp(path, root, n) == 0 && path[n] == '/') return path + n + 1;
-    if (strncmp(path, "/private", 8) == 0 && strncmp(path + 8, root, n) == 0 && path[8 + n] == '/') return path + 8 + n + 1;
+    const char *p = without_private(path), *r = without_private(root);
+    size_t n = strlen(r);
+    if (strncmp(p, r, n) == 0 && p[n] == '/') return p + n + 1;
     return NULL;
+}
+
+// The part of a path after its last '/' (the whole string when there is none).
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// Whether `loaded` names the file `want` (the last part of a path, compared whole).
+static int same_file_name(const char *loaded, const char *want) {
+    return *want && strcmp(base_name(loaded), want) == 0;
 }
 
 
@@ -424,7 +582,8 @@ static void run_probe(const char *spawn_path) {
     uint32_t flags = 0;
     int r = xcsops(getpid(), 0, &flags, sizeof(flags));
     note("self pid %d uid %d csflags 0x%x (csops rc %d)", getpid(), getuid(), flags, r);
-    char *blob = calloc(1, 65536);
+    char *blob = calloc(1, 65536 + 16);
+    if (!blob) { note("probe: allocation failed"); return; }
     r = xcsops(getpid(), 7, blob, 65536); // CS_OPS_ENTITLEMENTS_BLOB
     note("entitlements blob rc %d: task_for_pid-allow %s, platform-application %s, cs.debugger %s", r,
          strstr(blob + 8, "task_for_pid-allow") ? "yes" : "no", strstr(blob + 8, "platform-application") ? "yes" : "no",
@@ -434,8 +593,9 @@ static void run_probe(const char *spawn_path) {
     probe_tfp("launchd", 1);
     // SpringBoard and a few more processes by name
     int n = xlistpids(1 /*PROC_ALL_PIDS*/, 0, NULL, 0);
-    pid_t *pids = calloc(n / sizeof(pid_t) + 16, sizeof(pid_t));
-    n = xlistpids(1, 0, pids, n + 64 * (int)sizeof(pid_t));
+    size_t cap = (size_t)(n > 0 ? n : 0) + 64 * sizeof(pid_t);
+    pid_t *pids = calloc(1, cap);
+    n = pids ? xlistpids(1, 0, pids, (int)cap) : 0;
     for (int i = 0; i < n / (int)sizeof(pid_t); i++) {
         char p[4096] = {0};
         if (xpidpath(pids[i], p, sizeof(p)) > 0 && (strstr(p, "SpringBoard.app/SpringBoard") || strstr(p, "/frida-server") || strstr(p, "/mediaserverd")))
@@ -476,7 +636,7 @@ static pid_t find_pid_by_path(const char *exec_path, int budget_ms) {
         int n = xlistpids(1, 0, NULL, 0);
         if (n > 0) {
             pid_t *pids = calloc(n / sizeof(pid_t) + 64, sizeof(pid_t));
-            int got = xlistpids(1, 0, pids, n + 32 * (int)sizeof(pid_t)) / (int)sizeof(pid_t);
+            int got = pids ? xlistpids(1, 0, pids, n + 32 * (int)sizeof(pid_t)) / (int)sizeof(pid_t) : 0;
             for (int i = 0; i < got; i++) {
                 char p[4096] = {0};
                 if (xpidpath(pids[i], p, sizeof(p)) > 0) {
@@ -553,6 +713,18 @@ static uint32_t dyld_image_count(task_t task) {
     return n;
 }
 
+// Whether the process was started at or after `since`, so that it is the one this launch started. 0 when it started
+// earlier or when its start time cannot be read.
+static int started_since(pid_t pid, const struct timeval *since) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    memset(&kp, 0, sizeof(kp));
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len < sizeof(kp)) return 0;
+    struct timeval began = kp.kp_proc.p_starttime;
+    return began.tv_sec > since->tv_sec || (began.tv_sec == since->tv_sec && began.tv_usec >= since->tv_usec);
+}
+
 // 0: not started (go on with the other ways), 1: started suspended by the system, 2: it was running already and is
 // only read (g_borrowed): a user's app is never started again or ended.
 static int sbs_spawn(const char *bundle_id, const char *exec_path, pid_t *out_pid, task_t *out_task) {
@@ -562,26 +734,46 @@ static int sbs_spawn(const char *bundle_id, const char *exec_path, pid_t *out_pi
         kern_return_t rk = xtfp(mach_task_self(), running, &rt);
         note("SBS: %s is running already (pid %d), task_for_pid = %d %s", bundle_id, (int)running, rk, rk == KERN_SUCCESS ? "ok" : mach_error_string(rk));
         if (rk != KERN_SUCCESS) return 0;
-        if (dyld_image_count(rt) >= 2) {
+        // An app the user has just opened is also without images for a moment: look again before taking it for a leftover.
+        uint32_t images = dyld_image_count(rt);
+        int unreadable = g_list_failed;
+        if (images < 2 && !unreadable) {
+            usleep(300 * 1000);
+            images = dyld_image_count(rt);
+            unreadable = g_list_failed;
+        }
+        if (images >= 2) {
             *out_pid = running;
             *out_task = rt;
             g_borrowed = 1;
             return 2;
         }
-        // Still at the start: what an earlier run left behind. It is no use to read, and nothing else wants it.
+        if (unreadable) {
+            // An error is no proof that the process is a leftover: leave it alone.
+            note("SBS: pid %d: dyld's image list cannot be read; leaving it alone", (int)running);
+            mach_port_deallocate(mach_task_self(), rt);
+            return 0;
+        }
+        // Still at the start twice: what an earlier run left behind. It is no use to read, and nothing else wants it.
         note("SBS: pid %d never got past the start (a leftover of an earlier run); ending it", (int)running);
         end_process(running, rt);
+        mach_port_deallocate(mach_task_self(), rt);
     }
+    struct timeval launched;
+    gettimeofday(&launched, NULL);
     int lr = sbs_launch_child(bundle_id);
     note("SBS: launch of %s (suspended) -> %d", bundle_id, lr);
     if (lr != 0) {
         // The call may have started the app before it failed or was stopped: do not leave it behind.
         pid_t stray = find_pid_by_path(exec_path, 500);
-        if (stray) {
+        if (stray && started_since(stray, &launched)) {
             task_t st = MACH_PORT_NULL;
             if (xtfp(mach_task_self(), stray, &st) != KERN_SUCCESS) st = MACH_PORT_NULL;
             note("SBS: the failed launch left pid %d; ending it", (int)stray);
             end_process(stray, st);
+            if (st != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), st);
+        } else if (stray) {
+            note("SBS: pid %d was running before the launch; leaving it alone", (int)stray);
         }
         return 0;
     }
@@ -594,10 +786,30 @@ static int sbs_spawn(const char *bundle_id, const char *exec_path, pid_t *out_pi
     kern_return_t kr = xtfp(mach_task_self(), pid, &t);
     note("SBS: pid %d, task_for_pid = %d %s", pid, kr, kr == KERN_SUCCESS ? "ok" : mach_error_string(kr));
     if (kr != KERN_SUCCESS) {
-        end_process(pid, MACH_PORT_NULL);
+        if (started_since(pid, &launched)) end_process(pid, MACH_PORT_NULL);
+        else note("SBS: pid %d was running before the launch; leaving it alone", (int)pid);
         return 0;
     }
-    xsuspend(t);
+    if (!started_since(pid, &launched)) {
+        // The launch brought up no new process: this one was running before it. Read it when it is at work, never end it.
+        if (dyld_image_count(t) >= 2) {
+            note("SBS: pid %d was running before the launch; reading it as it is", (int)pid);
+            *out_pid = pid;
+            *out_task = t;
+            g_borrowed = 1;
+            return 2;
+        }
+        note("SBS: pid %d was running before the launch; leaving it alone", (int)pid);
+        mach_port_deallocate(mach_task_self(), t);
+        return 0;
+    }
+    if (xsuspend(t) != KERN_SUCCESS) {
+        // This launch started it (checked above) and it cannot be held: do not go on with it, and do not leave it.
+        note("SBS: suspending pid %d failed; ending it", (int)pid);
+        end_process(pid, t);
+        mach_port_deallocate(mach_task_self(), t);
+        return 0;
+    }
     *out_pid = pid;
     *out_task = t;
     return 1;
@@ -668,12 +880,18 @@ static int spawn_target(const char *bundle_id, const char *exec_path, pid_t *out
         kr = xtfp(mach_task_self(), pid, &t);
         note("posix_spawn running: task_for_pid = %d", kr);
         if (kr == KERN_SUCCESS) {
-            xsuspend(t);
-            *out_pid = pid;
-            *out_task = t;
-            return MODE_RACE;
+            if (xsuspend(t) == KERN_SUCCESS) {
+                *out_pid = pid;
+                *out_task = t;
+                return MODE_RACE;
+            }
+            // Running and not stoppable: no stable image to read. It is ours (just spawned): end it, try the next way.
+            note("posix_spawn running: suspending pid %d failed; ending it", (int)pid);
+            end_process(pid, t);
+            mach_port_deallocate(mach_task_self(), t);
+        } else {
+            end_process(pid, MACH_PORT_NULL);
         }
-        end_process(pid, MACH_PORT_NULL);
         g_pid = 0;
     }
 
@@ -703,17 +921,33 @@ static int spawn_target(const char *bundle_id, const char *exec_path, pid_t *out
 }
 
 // ---------------------------------------------------------------- bookkeeping of what was dumped
-static char *g_dumped[8192];
+#define MAX_TRIES 3
+static struct { char *rel; int settled; int tries; } g_dumped[8192];
 static int g_ndumped;
 
+// True when the image needs no further try: it was dumped, or it failed MAX_TRIES times.
 static int was_dumped(const char *rel) {
     for (int i = 0; i < g_ndumped; i++)
-        if (strcmp(g_dumped[i], rel) == 0) return 1;
+        if (strcmp(g_dumped[i].rel, rel) == 0) return g_dumped[i].settled || g_dumped[i].tries >= MAX_TRIES;
     return 0;
 }
 
-static void mark_dumped(const char *rel) {
-    if (g_ndumped < 8192) g_dumped[g_ndumped++] = strdup(rel);
+// Records how a try ended (settled: dump_image returned 1). A full table or a failed allocation forgets the image.
+static void record_dump(const char *rel, int settled) {
+    for (int i = 0; i < g_ndumped; i++) {
+        if (strcmp(g_dumped[i].rel, rel) == 0) {
+            if (settled) g_dumped[i].settled = 1;
+            else g_dumped[i].tries++;
+            return;
+        }
+    }
+    if (g_ndumped >= 8192) return;
+    char *copy = strdup(rel);
+    if (!copy) return;
+    g_dumped[g_ndumped].rel = copy;
+    g_dumped[g_ndumped].settled = settled;
+    g_dumped[g_ndumped].tries = settled ? 0 : 1;
+    g_ndumped++;
 }
 
 // Dumps every image dyld lists that lies inside the bundle and was not dumped yet.
@@ -728,9 +962,8 @@ static void dump_loaded(task_t task, uint64_t main_base, const char *bundle_root
         if (infos[i].imageLoadAddress == NULL) continue;
         if ((uint64_t)(uintptr_t)infos[i].imageLoadAddress == main_base) continue;
         char src[4096];
-        snprintf(src, sizeof(src), "%s/%s", bundle_root, rel);
-        mark_dumped(rel);
-        dump_image(task, (uint64_t)(uintptr_t)infos[i].imageLoadAddress, src, rel, out_root);
+        if (snprintf(src, sizeof(src), "%s/%s", bundle_root, rel) >= (int)sizeof(src)) continue;
+        record_dump(rel, dump_image(task, (uint64_t)(uintptr_t)infos[i].imageLoadAddress, src, rel, out_root));
     }
     free(infos);
     free(paths);
@@ -883,8 +1116,36 @@ static int inject_dlopen(task_t task, char **paths, int n, uint64_t *results) {
         results[i] = now.__x[0];
         done++;
     }
-    xsuspend(task);
+    if (xsuspend(task) != KERN_SUCCESS) note("inject: suspending the task again failed");
     return done;
+}
+
+// The executable a bundle names with CFBundleExecutable, resolved by CoreFoundation (loaded the way sbs_launch_child
+// loads it). On success `out` is <bundle>/<that name>, a Mach-O file; -1 when it cannot be told.
+static int bundle_exec_from_plist(const char *bundle, char *out, size_t cap) {
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
+    if (!cf) return -1;
+    const void *(*mkurl)(const void *, const unsigned char *, long, unsigned char) = dlsym(cf, "CFURLCreateFromFileSystemRepresentation");
+    const void *(*mkbundle)(const void *, const void *) = dlsym(cf, "CFBundleCreate");
+    const void *(*exec_url)(const void *) = dlsym(cf, "CFBundleCopyExecutableURL");
+    unsigned char (*get_path)(const void *, unsigned char, unsigned char *, long) = dlsym(cf, "CFURLGetFileSystemRepresentation");
+    void (*release)(const void *) = dlsym(cf, "CFRelease");
+    if (!mkurl || !mkbundle || !exec_url || !get_path || !release) return -1;
+    int result = -1;
+    const void *url = mkurl(NULL, (const unsigned char *)bundle, (long)strlen(bundle), 1);
+    const void *cfb = url ? mkbundle(NULL, url) : NULL;
+    const void *eurl = cfb ? exec_url(cfb) : NULL;
+    unsigned char resolved[4096];
+    if (eurl && get_path(eurl, 1, resolved, sizeof(resolved))) {
+        const char *name = strrchr((const char *)resolved, '/');
+        name = name ? name + 1 : (const char *)resolved;
+        // Only the file name counts: the executable of a bundle lies in its folder.
+        if (*name && snprintf(out, cap, "%s/%s", bundle, name) < (int)cap && is_macho_file(out)) result = 0;
+    }
+    if (eurl) release(eurl);
+    if (cfb) release(cfb);
+    if (url) release(url);
+    return result;
 }
 
 // Frameworks and dylibs in the bundle that are encrypted but not mapped in the task. With `force`, every one.
@@ -904,7 +1165,9 @@ static int inject_candidates(const char *bundle_root, cpu_type_t cpu, cpu_subtyp
             if (len > 10 && strcmp(e->d_name + len - 10, ".framework") == 0) {
                 char base[512];
                 snprintf(base, sizeof(base), "%.*s", (int)(len - 10), e->d_name);
-                snprintf(cand, sizeof(cand), "%s/%s/%s", dir, e->d_name, base);
+                char fw[4096];
+                snprintf(fw, sizeof(fw), "%s/%s", dir, e->d_name);
+                if (bundle_exec_from_plist(fw, cand, sizeof(cand)) != 0) snprintf(cand, sizeof(cand), "%s/%s/%s", dir, e->d_name, base);
             } else if (len > 6 && strcmp(e->d_name + len - 6, ".dylib") == 0) {
                 snprintf(cand, sizeof(cand), "%s/%s", dir, e->d_name);
             } else {
@@ -923,13 +1186,14 @@ static int inject_candidates(const char *bundle_root, cpu_type_t cpu, cpu_subtyp
             if (!force) {
                 int fd = open(cand, O_RDONLY);
                 if (fd < 0) continue;
-                uint64_t so = 0;
+                uint64_t so = 0, ss = 0;
                 struct crypt c;
-                int ok = find_slice(fd, cpu, sub, &so) == 0 && get_crypt(fd, so, &c) == 0 && c.cryptid != 0;
+                int ok = find_slice(fd, cpu, sub, &so, &ss) == 0 && get_crypt(fd, so, ss, &c) == 0 && c.cryptid != 0;
                 close(fd);
                 if (!ok) continue;
             }
-            out[n++] = strdup(cand);
+            char *copy = strdup(cand);
+            if (copy) out[n++] = copy;
         }
         closedir(dp);
     }
@@ -973,6 +1237,7 @@ static int spawn_ptrace(const char *exec_path, pid_t *out_pid, task_t *out_task)
 }
 
 static int find_bundle_exec(const char *bundle, char *out, size_t cap) {
+    if (bundle_exec_from_plist(bundle, out, cap) == 0) return 0;
     char base[1024];
     snprintf(base, sizeof(base), "%s", bundle);
     char *slash = strrchr(base, '/');
@@ -999,7 +1264,9 @@ static int find_bundle_exec(const char *bundle, char *out, size_t cap) {
     return -1;
 }
 
-static void dump_extensions(const char *bundle_root, const char *out_root) {
+// cpu/sub: the architecture of the main executable (0: unknown), used to tell from the file whether an extension is
+// encrypted before anything is started.
+static void dump_extensions(const char *bundle_root, const char *out_root, cpu_type_t cpu, cpu_subtype_t sub) {
     const char *subdirs[] = {"PlugIns", "Extensions", NULL};
     for (int s = 0; subdirs[s]; s++) {
         char dir[4096];
@@ -1020,6 +1287,19 @@ static void dump_extensions(const char *bundle_root, const char *out_root) {
             // skip it without starting anything when it is not encrypted
             const char *erel = relative_to(exe, bundle_root);
             if (!erel) continue;
+            if (cpu != 0) {
+                int efd = open(exe, O_RDONLY);
+                if (efd >= 0) {
+                    uint64_t so = 0, ss = 0;
+                    struct crypt ec;
+                    int er = find_slice(efd, cpu, sub, &so, &ss) == 0 ? get_crypt(efd, so, ss, &ec) : -1;
+                    close(efd);
+                    if (er > 0 || (er == 0 && ec.cryptid == 0)) {
+                        printf("SKIP\t%s\t%s\n", erel, er > 0 ? "no encryption info" : "cryptid 0");
+                        continue;
+                    }
+                }
+            }
             pid_t pid = 0;
             task_t task = MACH_PORT_NULL;
             if (!spawn_ptrace(exe, &pid, &task)) {
@@ -1028,8 +1308,7 @@ static void dump_extensions(const char *bundle_root, const char *out_root) {
             }
             uint64_t base = 0;
             if (find_main_base(task, &base) == 0) {
-                mark_dumped(erel);
-                dump_image(task, base, exe, erel, out_root);
+                record_dump(erel, dump_image(task, base, exe, erel, out_root));
             } else {
                 printf("FAIL\t%s\tmain image not found in the task\n", erel);
             }
@@ -1037,6 +1316,7 @@ static void dump_extensions(const char *bundle_root, const char *out_root) {
             end_process(pid, task);
             g_pid = 0;
             g_task = MACH_PORT_NULL;
+            mach_port_deallocate(mach_task_self(), task);
         }
         closedir(dp);
     }
@@ -1209,9 +1489,8 @@ int main(int argc, char **argv) {
     memset(&main_hdr, 0, sizeof(main_hdr));
     if (have_main) {
         const char *rel = relative_to(exec_path, bundle_root);
-        if (!rel) rel = strrchr(exec_path, '/') + 1;
-        mark_dumped(rel);
-        dump_image(task, main_base, exec_path, rel, out_root);
+        if (!rel) rel = base_name(exec_path);
+        record_dump(rel, dump_image(task, main_base, exec_path, rel, out_root));
         read_mem(task, main_base, &main_hdr, sizeof(main_hdr));
     } else {
         printf("FAIL\t-\tmain image not found in the task\n");
@@ -1259,23 +1538,27 @@ int main(int argc, char **argv) {
             }
             if (last_count >= 2 && now_ms() - last_change >= 80) break;
         }
-        xsuspend(task);
-        note("suspended after %llu ms, dyld lists %u images", (unsigned long long)(now_ms() - t0), last_count);
+        int held = xsuspend(task) == KERN_SUCCESS;
+        if (!held) note("suspending the app after dyld has loaded failed; its images are read as they are, nothing is injected");
+        note("%s after %llu ms, dyld lists %u images", held ? "suspended" : "not suspended", (unsigned long long)(now_ms() - t0), last_count);
         dump_loaded(task, main_base, bundle_root, out_root);
 
         // 4. frameworks the app did not link: have the app load them
-        if (inject && mode != MODE_PTRACE) {
+        // Injection changes the state of a thread: only in a task that is held.
+        if (inject && mode != MODE_PTRACE && held) {
             struct dyld_image_info *infos = NULL;
             char *pool = NULL;
             uint32_t count = list_images(task, &infos, &pool);
             char *cands[512];
             int nc = 0;
-            if (inject_path) cands[nc++] = strdup(inject_path);
+            if (inject_path) {
+                if ((cands[nc] = strdup(inject_path))) nc++;
+            }
             else nc = inject_candidates(bundle_root, main_hdr.cputype, main_hdr.cpusubtype, infos, count, force_inject, cands, 512);
             if (nc > 0) {
                 note("injecting dlopen for %d framework(s)", nc);
                 uint64_t *res = calloc(nc, sizeof(uint64_t));
-                int done = inject_dlopen(task, cands, nc, res);
+                int done = res ? inject_dlopen(task, cands, nc, res) : 0;
                 for (int i = 0; i < nc; i++) {
                     const char *rel = relative_to(cands[i], bundle_root);
                     printf("INJECT\t%s\t%s\n", rel ? rel : cands[i], i < done ? (res[i] ? "loaded" : "dlopen returned NULL") : "not run");
@@ -1286,8 +1569,8 @@ int main(int argc, char **argv) {
                     char *pool2 = NULL;
                     uint32_t n2 = list_images(task, &after, &pool2);
                     int before = 0, now_listed = 0;
-                    for (uint32_t i = 0; i < count; i++) before |= infos[i].imageFilePath && strstr(infos[i].imageFilePath, strrchr(inject_path, '/') + 1);
-                    for (uint32_t i = 0; i < n2; i++) now_listed |= after[i].imageFilePath && strstr(after[i].imageFilePath, strrchr(inject_path, '/') + 1);
+                    for (uint32_t i = 0; i < count; i++) before |= infos[i].imageFilePath && same_file_name(infos[i].imageFilePath, base_name(inject_path));
+                    for (uint32_t i = 0; i < n2; i++) now_listed |= after[i].imageFilePath && same_file_name(after[i].imageFilePath, base_name(inject_path));
                     printf("INJECTCHECK\t%s\tlisted before: %d, after: %d (%u -> %u images)\n", inject_path, before, now_listed, count, n2);
                 }
                 dump_loaded(task, main_base, bundle_root, out_root);
@@ -1299,14 +1582,23 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Whatever failed on the way gets one more look before the process is let go: by now everything dyld maps is there.
+    if (have_main) {
+        const char *rel = relative_to(exec_path, bundle_root);
+        if (!rel) rel = base_name(exec_path);
+        if (!was_dumped(rel)) record_dump(rel, dump_image(task, main_base, exec_path, rel, out_root));
+        dump_loaded(task, main_base, bundle_root, out_root);
+    }
+
     if (mode == MODE_PTRACE && !run) xptrace(PT_KILL_, pid, NULL, 0);
     if (mode != MODE_ATTACH) end_process(pid, task);
     g_pid = 0;
     g_task = MACH_PORT_NULL;
     g_borrowed = 0;
+    if (task != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), task);   // our own right; the app is not touched
 
     // 5. app extensions
-    if (appex) dump_extensions(bundle_root, out_root);
+    if (appex) dump_extensions(bundle_root, out_root, have_main ? main_hdr.cputype : 0, main_hdr.cpusubtype);
     fflush(stdout);
     return 0;
 }
